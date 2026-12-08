@@ -21,6 +21,9 @@ and this project follows the versioning policy documented in
 
 ### Fixed
 
+- Bound incoming JSON-RPC frame headers to 8 KiB and bodies to 64 MiB to prevent
+  peer-controlled unbounded buffering and body allocation.
+- Restore the upstream license attribution required by the CI attribution check.
 - Preserve raw JSON payloads when known session events fail typed decoding.
 - Subscribe before sending in `send_and_collect` so early response and idle events
   are retained, and avoid duplicating streamed deltas with full message content.

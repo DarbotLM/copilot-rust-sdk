@@ -4,11 +4,26 @@
 //! Transport layer for the Copilot SDK.
 //!
 //! Provides async byte I/O and Content-Length message framing (LSP-style).
+//! Incoming frames are limited to 8 KiB of headers and 64 MiB of body data.
 
 use crate::error::{CopilotError, Result};
 use std::future::Future;
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+const MAX_HEADER_BYTES: usize = 8 * 1024;
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn validate_content_length(content_length: Option<usize>) -> Result<usize> {
+    let length = content_length
+        .ok_or_else(|| CopilotError::Protocol("Missing Content-Length header".into()))?;
+    if length > MAX_MESSAGE_BYTES {
+        return Err(CopilotError::Protocol(
+            "Content-Length exceeds maximum message size".into(),
+        ));
+    }
+    Ok(length)
+}
 
 // =============================================================================
 // Transport Trait
@@ -257,9 +272,10 @@ where
     pub async fn read_message(&mut self) -> Result<String> {
         // Read headers until empty line
         let mut content_length: Option<usize> = None;
+        let mut header_bytes_remaining = MAX_HEADER_BYTES;
 
         loop {
-            let line = self.read_line().await?;
+            let line = self.read_line(&mut header_bytes_remaining).await?;
 
             // Empty line signals end of headers
             if line.is_empty() {
@@ -276,8 +292,7 @@ where
             }
         }
 
-        let content_length = content_length
-            .ok_or_else(|| CopilotError::Protocol("Missing Content-Length header".into()))?;
+        let content_length = validate_content_length(content_length)?;
 
         // Read the message body
         let mut message = vec![0u8; content_length];
@@ -315,7 +330,7 @@ where
     }
 
     /// Read a single line (up to \r\n or \n).
-    async fn read_line(&mut self) -> Result<String> {
+    async fn read_line(&mut self, header_bytes_remaining: &mut usize) -> Result<String> {
         let mut line = String::new();
 
         loop {
@@ -327,6 +342,9 @@ where
                 }
             }
 
+            *header_bytes_remaining = header_bytes_remaining
+                .checked_sub(1)
+                .ok_or_else(|| CopilotError::Protocol("Headers exceed maximum size".into()))?;
             let c = self.buffer[self.buffer_pos] as char;
             self.buffer_pos += 1;
 
@@ -391,9 +409,10 @@ impl<T: Transport> MessageFramer<T> {
     pub async fn read_message(&mut self) -> Result<String> {
         // Read headers until empty line
         let mut content_length: Option<usize> = None;
+        let mut header_bytes_remaining = MAX_HEADER_BYTES;
 
         loop {
-            let line = self.read_line().await?;
+            let line = self.read_line(&mut header_bytes_remaining).await?;
 
             // Empty line signals end of headers
             if line.is_empty() {
@@ -411,8 +430,7 @@ impl<T: Transport> MessageFramer<T> {
             // Ignore other headers (e.g., Content-Type)
         }
 
-        let content_length = content_length
-            .ok_or_else(|| CopilotError::Protocol("Missing Content-Length header".into()))?;
+        let content_length = validate_content_length(content_length)?;
 
         // Read the message body
         let mut message = vec![0u8; content_length];
@@ -471,7 +489,7 @@ impl<T: Transport> MessageFramer<T> {
     }
 
     /// Read a single line (up to \r\n or \n).
-    async fn read_line(&mut self) -> Result<String> {
+    async fn read_line(&mut self, header_bytes_remaining: &mut usize) -> Result<String> {
         let mut line = String::new();
 
         loop {
@@ -483,6 +501,9 @@ impl<T: Transport> MessageFramer<T> {
                 }
             }
 
+            *header_bytes_remaining = header_bytes_remaining
+                .checked_sub(1)
+                .ok_or_else(|| CopilotError::Protocol("Headers exceed maximum size".into()))?;
             let c = self.buffer[self.buffer_pos] as char;
             self.buffer_pos += 1;
 
@@ -607,6 +628,69 @@ impl Transport for MemoryTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_reject_oversized_frames() {
+        let cases = [
+            (
+                format!("Content-Length: {}\r\n\r\n", MAX_MESSAGE_BYTES + 1),
+                "Content-Length exceeds maximum message size",
+            ),
+            (
+                format!("Content-Length: {}\r\n\r\n", usize::MAX),
+                "Content-Length exceeds maximum message size",
+            ),
+            (
+                format!("Content-Length: {}0\r\n\r\n", usize::MAX),
+                "Invalid Content-Length",
+            ),
+            (
+                "X".repeat(MAX_HEADER_BYTES + 1),
+                "Headers exceed maximum size",
+            ),
+            (
+                format!(
+                    "{}Content-Length: 0\r\n\r\n",
+                    "X: y\r\n".repeat(MAX_HEADER_BYTES / 6)
+                ),
+                "Headers exceed maximum size",
+            ),
+        ];
+
+        for (data, expected) in cases {
+            let mut reader = MessageReader::new(data.as_bytes());
+            let mut framer = MessageFramer::new(MemoryTransport::new(data.as_bytes().to_vec()));
+            for result in [reader.read_message().await, framer.read_message().await] {
+                assert!(
+                    matches!(result, Err(CopilotError::Protocol(ref message)) if message.contains(expected)),
+                    "Expected {expected}, got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_header_limit_boundary_and_reset() {
+        let suffix = "\r\nContent-Length: 0\r\n\r\n";
+        let header = format!("{}{}", "X".repeat(MAX_HEADER_BYTES - suffix.len()), suffix);
+        let data = header.repeat(2);
+        let mut reader = MessageReader::new(data.as_bytes());
+        let mut framer = MessageFramer::new(MemoryTransport::new(data.as_bytes().to_vec()));
+
+        for _ in 0..2 {
+            assert_eq!(reader.read_message().await.unwrap(), "");
+            assert_eq!(framer.read_message().await.unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn test_message_limit_boundary() {
+        assert_eq!(
+            validate_content_length(Some(MAX_MESSAGE_BYTES)).unwrap(),
+            MAX_MESSAGE_BYTES
+        );
+        assert_eq!(validate_content_length(Some(0)).unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn test_read_message() {
